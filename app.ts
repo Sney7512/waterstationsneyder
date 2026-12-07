@@ -1,6 +1,12 @@
-import { stations, neighborhoods } from './demo-data.js';
-import type { Station, Status, Kind } from './demo-data.js';
-import { drawMap } from './map-art.js';
+import { stations as sampleStations, neighborhoods } from './demo-data.js';
+import type { Station as SampleStation, Status, Kind } from './demo-data.js';
+import { focusOn, mountMap, showPins, zoomBy } from './map.js';
+
+/** A station from /api/stations. Status, rating, neighborhood and hours aren't collected yet. */
+type Station = Omit<SampleStation, 'x' | 'y' | 'status' | 'open'> & {
+  lat: number; lng: number; seasonal: boolean; status?: Status; open?: boolean;
+};
+type ApiStation = { id: number; name: string; lat: number; lng: number; bottleFiller: boolean; fountain: boolean; seasonal: boolean };
 
 type View = 'map' | 'stats' | 'account' | 'saved';
 type Modal = 'filters' | 'route' | 'transit' | 'report' | 'suggest' | 'moderate' | 'login' | 'signup' | 'reset';
@@ -17,13 +23,63 @@ const statuses = Object.keys(statusIcons) as Status[];
 const water = (station: Station) => station.kind === 'Bottle filler' || station.kind === 'Fountain';
 const state = {
   view:'map' as View, selected:0, open:false, bottle:false, accessible:false, working:false,
-  kind:'Water', minutes:0, mode:'Walk', zoom:1, route:false, transit:'',
+  kind:'Water', minutes:0, mode:'Walk', route:false, transit:'',
   account:'', rating:0, reportStatus:'Working' as Status,
-  saved:new Set([1,2,4]), reports:[] as Report[], reviews:[] as Review[],
+  saved:new Set<number>(), reports:[] as Report[], reviews:[] as Review[],
   submissions:[] as Submission[],
 };
 let timer: number;
 let opener: HTMLElement | null = null;
+let stations: Station[] = [];
+let loading = true;
+let pinned: Station[] = []; // stations on the map in the current view
+let focused = 0; // the station the map last flew to
+
+// Distances are measured from the visitor once they share their location, else from downtown.
+const origin = { lat: 42.355, lng: -71.0656, label: 'downtown Boston' };
+
+function milesBetween(a: {lat:number; lng:number}, b: {lat:number; lng:number}) {
+  const rad = Math.PI / 180;
+  const h = Math.sin((b.lat - a.lat) * rad / 2) ** 2 +
+    Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin((b.lng - a.lng) * rad / 2) ** 2;
+  return 3958.8 * 2 * Math.asin(Math.sqrt(h));
+}
+
+function measure() {
+  for (const station of stations) station.miles = Number(milesBetween(origin, station).toFixed(1));
+}
+
+async function loadStations() {
+  try {
+    const response = await fetch('/api/stations');
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const body = await response.json() as { stations: ApiStation[] };
+    stations = body.stations.map(s => ({
+      id:s.id, name:s.name, lat:s.lat, lng:s.lng, seasonal:s.seasonal,
+      kind:s.bottleFiller ? 'Bottle filler' : 'Fountain',
+      neighborhood:'', miles:0, rating:0, accessible:false, brokenReports:0,
+    }));
+    measure();
+  } catch {
+    notify("Couldn't load stations. Is the server running?");
+  }
+  loading = false;
+  render();
+}
+
+/** Asks for the visitor's location once; distances are from downtown Boston if they say no. */
+function locate(): Promise<void> {
+  if (origin.label === 'you' || !navigator.geolocation) return Promise.resolve();
+  return new Promise(resolve => navigator.geolocation.getCurrentPosition(
+    position => {
+      Object.assign(origin, {lat:position.coords.latitude, lng:position.coords.longitude, label:'you'});
+      measure();
+      resolve();
+    },
+    () => { notify('Location unavailable, so distances are from downtown Boston.'); resolve(); },
+    {timeout:8000, maximumAge:60000},
+  ));
+}
 
 function safe(value: string) {
   const span = document.createElement('span');
@@ -38,8 +94,14 @@ function notify(message: string) {
   timer = window.setTimeout(() => { notice.hidden = true; }, 4500);
 }
 
-function chip(status: Status) {
+function chip(status?: Status) {
+  if (!status) return '<span class="chip unreported">No reports yet</span>';
   return `<span class="chip ${status.toLowerCase()}">${statusIcons[status]} ${status}</span>`;
+}
+
+/** "Bottle filler · Seasonal", skipping what isn't known yet (like the neighborhood). */
+function describe(station: Station) {
+  return [station.neighborhood, station.kind, station.seasonal ? 'Seasonal' : ''].filter(Boolean).join(' · ');
 }
 
 function current() {
@@ -47,13 +109,11 @@ function current() {
 }
 
 function visibleStations() {
-  const transitIds = state.transit === 'Ruggles' ? [1,7,12] : state.transit === 'Park Street' ? [2,3,11] : [4,13];
+  // Route and MBTA searches aren't linked yet (see the 'route' and 'transit' forms below).
   return stations.filter(station =>
-    (state.transit ? transitIds.includes(station.id) && station.kind !== 'Bike repair'
-      : state.route ? [1,2,4,11].includes(station.id)
-      : state.kind === 'All' || (state.kind === 'Water' ? water(station) : state.kind === station.kind)) &&
+    (state.kind === 'All' || (state.kind === 'Water' ? water(station) : state.kind === station.kind)) &&
     (!state.bottle || station.kind === 'Bottle filler') &&
-    (!state.open || station.open) &&
+    (!state.open || station.open !== false) && // no hours in the data yet, so nothing is known closed
     (!state.accessible || station.accessible) &&
     (!state.working || station.status === 'Working') &&
     (!state.minutes || station.miles * (state.mode === 'Walk' ? 20 : 5) <= state.minutes)
@@ -62,18 +122,15 @@ function visibleStations() {
 
 function stationCard(station: Station) {
   return `<button class="station ${state.selected === station.id ? 'active' : ''}" data-station="${station.id}">
-    <strong>${station.name}</strong><small>${station.neighborhood} · ${station.kind}<br>${station.miles} mi · ${Math.round(station.miles*20)} min walk</small>
+    <strong>${safe(station.name)}</strong><small>${describe(station)}<br>${station.miles} mi · ${Math.round(station.miles*20)} min walk</small>
     <span class="spread">${chip(station.status)} <span class="rating">${station.rating ? '★ '+station.rating.toFixed(1) : ''}</span></span>
   </button>`;
 }
 
 function mapPanel(items: Station[]) {
-  return `<section class="map" aria-label="Illustrative map of Boston">
-    <div class="map-layer" style="transform:scale(${state.zoom})">
-      <canvas aria-hidden="true"></canvas>
-      ${items.map(station => `<button class="pin ${station.status.toLowerCase()} ${state.selected===station.id?'selected':''}" style="left:${station.x}%;top:${station.y}%"
-        aria-label="${station.name}, ${station.status}" data-station="${station.id}"><span aria-hidden="true">${statusIcons[station.status]}</span></button>`).join('')}
-    </div>
+  pinned = items; // render() puts these on the map
+  return `<section class="map" aria-label="Map of Boston">
+    <div class="map-canvas"></div>
     <div class="map-tools">
       <button data-action="bottle" aria-pressed="${state.bottle}">Bottle filler</button>
       <button data-action="open" aria-pressed="${state.open}">Open now</button>
@@ -88,38 +145,36 @@ function mapPanel(items: Station[]) {
 }
 
 function reviewsFor(station: Station) {
-  const userReviews = state.reviews.filter(review => review.name === station.name);
-  const demo = station.id === 1 ? [
-    {rating:5,comment:'Line between classes.'},{rating:4,comment:'Great spot for a quick refill.'},{rating:5,comment:'Always works.'},
-  ] : [];
-  const reviews = [...userReviews,...demo];
+  const reviews = state.reviews.filter(review => review.name === station.name);
   return reviews.length ? reviews.map(review => `<div class="review"><span class="rating" aria-label="${review.rating} out of 5 stars">${'★'.repeat(review.rating)}</span><p>${safe(review.comment)}</p></div>`).join('') : '<p class="muted">No reviews yet.</p>';
 }
 
 function mapView() {
   const selected = current();
   const items = visibleStations();
-  const heading = state.route ? 'Along the sample route' : state.transit ? `Within 200 m of ${state.transit}` : 'Nearby refill stations';
+  const heading = 'Nearby refill stations';
+  const openNow = selected?.open === undefined ? '' : selected.open ? 'Open now' : 'Closed now'; // no hours in the data yet
   return `<div class="map-layout"><section class="sidebar ${selected?'detail':''}">
     ${selected ? `
       <button class="back" data-action="back-map">← Back to map</button>
-      <div class="spread"><h1>${selected.name}</h1><button data-action="favorite" aria-label="Save station" aria-pressed="${state.saved.has(selected.id)}">${state.saved.has(selected.id)?'♥':'♡'}</button></div>
-      <p class="muted">${selected.neighborhood} · ${selected.kind}</p>
-      <div class="spread"><span>${selected.open?'Open now':'Closed now'} · ${selected.accessible?'Wheelchair accessible':'Accessibility unconfirmed'}</span>${chip(selected.status)}</div>
-      <ul class="hours">${['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(day=>`<li>${day} · 07:00–23:00 (sample)</li>`).join('')}</ul>
+      <div class="spread"><h1>${safe(selected.name)}</h1><button data-action="favorite" aria-label="Save station" aria-pressed="${state.saved.has(selected.id)}">${state.saved.has(selected.id)?'♥':'♡'}</button></div>
+      <p class="muted">${describe(selected)}</p>
+      <div class="spread"><span>${[openNow, selected.accessible?'Wheelchair accessible':'Accessibility unconfirmed'].filter(Boolean).join(' · ')}</span>${chip(selected.status)}</div>
+      <ul class="hours"><li>${selected.seasonal ? 'Seasonal: usually shut off in winter. ' : ''}Opening hours aren’t listed in OpenStreetMap.</li></ul>
       <div class="actions"><button class="primary" data-action="directions">Directions</button><button data-modal="report">Report status</button></div>
       <h2 style="margin-top:24px">Reviews</h2>${reviewsFor(selected)}
     ` : `
       <header><h1>RefillMap</h1><p class="muted">Boston, Massachusetts</p></header>
-      <h2>${heading}</h2><p class="muted">${items.length} sample locations · sorted by distance</p>
-      ${items.map(stationCard).join('') || '<p>No locations match these filters.</p>'}
+      <h2>${heading}</h2><p class="muted">${loading ? 'Loading stations…' : `${items.length} stations · sorted by distance from ${origin.label}`}</p>
+      ${items.map(stationCard).join('') || (loading ? '' : '<p>No locations match these filters.</p>')}
     `}
-    <small>Illustrative map and sample data</small>
+    <small>Station data © OpenStreetMap contributors</small>
   </section>${mapPanel(items)}</div>`;
 }
 
 function statsView() {
-  const waters = stations.filter(water);
+  // Still sample data: needs neighborhood boundaries, Census population and status reports.
+  const waters = sampleStations.filter(station => station.kind === 'Bottle filler' || station.kind === 'Fountain');
   const population = neighborhoods.reduce((total,n) => total+n.population,0);
   const ranked = neighborhoods.map(n => ({
     name:n.name,
@@ -129,15 +184,15 @@ function statsView() {
   return `<section class="page"><h1>Refill access, neighborhood by neighborhood</h1><p class="muted">Boston · Sample data</p>
     <div class="metrics"><div class="metric"><strong>${waters.length}</strong>Refill stations</div><div class="metric"><strong>${neighborhoods.length}</strong>Boston neighborhoods</div><div class="metric"><strong>${(waters.length*10000/population).toFixed(2)}</strong>Stations per 10,000 residents</div></div>
     <div class="panel"><h2>Refill stations per 10,000 residents</h2>${ranked.map(n => `<div class="bar-row"><span>${n.name}</span><span class="bar" aria-hidden="true"><i style="width:${n.rate/ranked[0].rate*100}%"></i></span><strong>${n.rate.toFixed(2)}</strong></div>`).join('')}</div>
-    <div class="panel"><h2>Most broken reports in 30 days</h2>${broken.map(station => `<p class="spread"><button data-station="${station.id}">${station.name}</button><strong>${station.brokenReports} reports</strong></p>`).join('')}</div></section>`;
+    <div class="panel"><h2>Most broken reports in 30 days</h2>${broken.map(station => `<p class="spread"><span>${station.name}</span><strong>${station.brokenReports} reports</strong></p>`).join('')}</div></section>`;
 }
 
 function accountView() {
   return `<section class="page"><h1>Account</h1><p class="muted">Your reports, reviews, and saved refill stops in one place.</p>
     <div class="columns"><div class="panel tinted">${state.account ? `<h2>Welcome, ${safe(state.account)}</h2><p>Demo session</p><button data-action="logout">Sign out</button>`
       : '<h2>Welcome back</h2><p>Try the account screens with sample data.</p><div class="actions"><button class="primary" data-modal="login">Log in</button><button data-modal="signup">Sign up</button></div>'}</div>
-    <div><div class="panel"><h2>My reports</h2>${state.reports.map(report=>`<p>${report.name} · ${chip(report.status)}<br>${safe(report.comment)}</p>`).join('') || '<p class="muted">No reports in this demo session.</p>'}</div>
-    <div class="panel"><h2>My reviews</h2>${state.reviews.map(review=>`<p>${review.name} · ${review.rating}/5<br>${safe(review.comment)}</p>`).join('') || '<p class="muted">No reviews in this demo session.</p>'}</div>
+    <div><div class="panel"><h2>My reports</h2>${state.reports.map(report=>`<p>${safe(report.name)} · ${chip(report.status)}<br>${safe(report.comment)}</p>`).join('') || '<p class="muted">No reports in this demo session.</p>'}</div>
+    <div class="panel"><h2>My reviews</h2>${state.reviews.map(review=>`<p>${safe(review.name)} · ${review.rating}/5<br>${safe(review.comment)}</p>`).join('') || '<p class="muted">No reviews in this demo session.</p>'}</div>
     <div class="panel"><h2>Saved stations</h2><button data-view="saved">View saved stations</button></div>
     <div class="panel"><h2>Location submissions</h2><div class="actions"><button data-modal="suggest">Suggest a location</button><button data-modal="moderate">Moderation queue</button></div></div></div></div></section>`;
 }
@@ -145,7 +200,7 @@ function accountView() {
 function savedView() {
   const items = stations.filter(station=>state.saved.has(station.id));
   return `<section class="page"><div class="spread"><h1>Your favorite refill stops.</h1><button data-action="back-map">Explore map</button></div>
-    <p class="muted">${items.length} saved stations</p><div class="columns"><div>${items.map(station=>`<div class="panel">${stationCard(station)}<button data-remove="${station.id}" aria-label="Remove ${station.name} from saved stations">♥ Remove</button></div>`).join('') || '<p>No saved stations.</p>'}</div>
+    <p class="muted">${items.length} saved stations</p><div class="columns"><div>${items.map(station=>`<div class="panel">${stationCard(station)}<button data-remove="${station.id}" aria-label="Remove ${safe(station.name)} from saved stations">♥ Remove</button></div>`).join('') || '<p>No saved stations.</p>'}</div>
     ${mapPanel(items)}</div></section>`;
 }
 
@@ -157,11 +212,21 @@ function render() {
     if (button.getAttribute('data-view') === (state.view==='saved'?'account':state.view)) button.setAttribute('aria-current','page');
     else button.removeAttribute('aria-current');
   });
-  const canvas = main.querySelector('canvas');
-  if (canvas) drawMap(canvas,state.route && state.view==='map');
+  const slot = main.querySelector('.map-canvas');
+  if (!slot) return;
+  mountMap(slot);
+  showPins(pinned.map(station => ({
+    id:station.id, lat:station.lat, lng:station.lng,
+    label:`${station.name}, ${station.status ?? 'no reports yet'}`,
+    tone:station.status?.toLowerCase() ?? 'unreported',
+    icon:station.status ? statusIcons[station.status] : '',
+  })), state.selected);
+  const selected = current();
+  if (selected && selected.id !== focused) focusOn(selected.lat, selected.lng);
+  focused = selected?.id ?? 0;
 }
 
-const options = (values: string[]) => values.map(value=>`<option>${value}</option>`).join('');
+const options = (values: string[]) => values.map(value=>`<option>${safe(value)}</option>`).join('');
 const input = (name: string, label: string, type = 'text') =>
   `<label>${label}<input name="${name}" type="${type}" required></label>`;
 
@@ -182,7 +247,7 @@ function modalContent(name: Modal): [string,string,string] {
       return ['Find essentials near MBTA', `<label>Transit stop<select name="stop">${options(['Ruggles','Park Street','South Station'])}</select></label>
         <p class="muted">Preview water, restrooms and AEDs within a sample 200 m radius.</p>`, 'Show locations'];
     case 'report':
-      return ['Report station status', `<p class="muted">${current()?.name}</p>
+      return ['Report station status', `<p class="muted">${safe(current()?.name ?? '')}</p>
         <fieldset><legend>How is this station right now?</legend><div class="actions">
         ${statuses.map(status=>`<button type="button" class="status-option ${status.toLowerCase()}" data-status="${status}" aria-pressed="${state.reportStatus===status}">${statusIcons[status]} ${status}</button>`).join('')}</div></fieldset>
         <label>Status comment (optional)<textarea name="comment" rows="2" maxlength="500"></textarea></label>
@@ -226,7 +291,7 @@ function openModal(name: Modal) {
 }
 
 function clearSearch() {
-  Object.assign(state,{route:false,transit:'',selected:0,bottle:false,open:false,accessible:false,working:false,kind:'Water',minutes:0,zoom:1});
+  Object.assign(state,{route:false,transit:'',selected:0,bottle:false,open:false,accessible:false,working:false,kind:'Water',minutes:0});
 }
 
 function selectStation(id: number) {
@@ -241,15 +306,24 @@ function action(name: string) {
     case 'open': state.open=!state.open; state.selected=0; break;
     case 'bottle': state.bottle=!state.bottle; state.selected=0; break;
     case 'clear-search': clearSearch(); break;
-    case 'zoom-in': state.zoom=Math.min(2,state.zoom+.2); break;
-    case 'zoom-out': state.zoom=Math.max(1,state.zoom-.2); break;
-    case 'nearest': {
-      const nearest = visibleStations().find(station=>water(station) && station.status==='Working' && station.open);
-      if (nearest) selectStation(nearest.id);
-      else notify('No open, working water stations match this search.');
-      break;
+    case 'zoom-in': zoomBy(1); return;
+    case 'zoom-out': zoomBy(-1); return;
+    case 'nearest':
+      locate().then(() => {
+        // Nearest one not reported broken or closed (most have no reports yet).
+        const nearest = visibleStations().find(station =>
+          water(station) && station.status !== 'Broken' && station.status !== 'Closed' && station.open !== false);
+        if (nearest) selectStation(nearest.id);
+        else notify('No water stations match this search.');
+        render();
+        main.querySelector<HTMLElement>(nearest ? '.back' : '[data-action="nearest"]')?.focus();
+      });
+      return;
+    case 'directions': {
+      const station = current();
+      if (station) window.open(`https://www.google.com/maps/dir/?api=1&destination=${station.lat},${station.lng}&travelmode=walking`, '_blank', 'noopener');
+      return;
     }
-    case 'directions': openModal('route'); return;
     case 'close': dialog.close(); return;
     case 'favorite':
       if (state.saved.has(state.selected)) state.saved.delete(state.selected);
@@ -260,7 +334,6 @@ function action(name: string) {
   render();
   const replacement = main.querySelector<HTMLElement>(`[data-action="${name}"]`);
   replacement?.focus({preventScroll:true});
-  if (name==='nearest' && state.selected) main.querySelector<HTMLElement>('.back')?.focus();
 }
 
 document.addEventListener('click', event=>{
@@ -320,13 +393,12 @@ dialog.addEventListener('submit',event=>{
       Object.assign(state,{view:'map',kind:value('kind'),mode:value('mode'),minutes:Number(value('minutes')),accessible:data.has('accessible'),working:data.has('working'),bottle:false,selected:0,route:false,transit:''});
       break;
     case 'route':
-      clearSearch();
-      Object.assign(state,{view:'map',route:true});
-      notify('Showing an illustrative route with sample stops.');
+      // TODO: link to a walking-route service (PottySpotty uses OpenRouteService in lib/route.ts).
+      notify('Route planning isn’t linked to real data yet.');
       break;
     case 'transit':
-      clearSearch();
-      Object.assign(state,{view:'map',transit:value('stop')});
+      // TODO: link to MBTA stops (from OpenStreetMap or the MBTA API) and search around them.
+      notify('MBTA search isn’t linked to real data yet.');
       break;
     case 'report': {
       const station=current();
@@ -363,3 +435,4 @@ dialog.addEventListener('submit',event=>{
 });
 
 render();
+loadStations();

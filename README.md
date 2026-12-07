@@ -1,30 +1,35 @@
 # RefillMap frontend
 
-Run from this directory. The generated JavaScript is included, so the server can
-start without a build or package installation.
+Run it with the server in [`server/`](server/README.md), which serves this frontend and the REST
+API together at http://localhost:3000:
 
 ```sh
-python3 -m http.server 8000
+cd server && npm install && npm run dev
 ```
 
-Open http://localhost:8000. After editing TypeScript, rebuild with Node 24.
+See [server/README.md](server/README.md) for database setup and the API reference. The map
+library and the stations come from that server, so opening the page from another web server
+(like `python3 -m http.server`) no longer shows the map.
+
+After editing the TypeScript here, rebuild the JavaScript (the generated files are committed):
 
 ```sh
 node build.mjs
 ```
 
-The map, locations, route, travel times, transit proximity, neighborhood
-populations and availability are illustrative. Demo reports, reviews, favorites,
-account state and moderation decisions reset when the page reloads. Enter sample
-credentials only. The demo has no network requests and does not persist passwords.
+The map is real: MapLibre with OpenFreeMap's free tiles (no API key), showing the stations from
+the database. Route planning, MBTA search, the stats page, opening hours and
+availability are still illustrative or missing. Demo reports, reviews, favorites, account state
+and moderation decisions reset when the page reloads. Enter sample credentials only.
 
 ## Backend connection points
 
 | UI flow | Current code | Backend data or action |
 | --- | --- | --- |
-| Map, filters and station details | `visibleStations`, `mapView`, `demo-data.ts` | Location search, opening hours, status, distance, reviews |
-| Map drawing and pins | `drawMap`, `mapPanel` | Replace canvas with MapLibre and use location coordinates |
-| Walking route and MBTA | `route` and `transit` form branches | Route geometry and search radius, or stop ID and radius |
+| Map, filters and station details | `loadStations`, `visibleStations`, `mapView` | **Linked** to `GET /api/stations` (name, coordinates, bottle filler, seasonal). Still needed: opening hours, status, reviews, neighborhood |
+| Map drawing and pins | `map.ts`, `mapPanel`, `render` | **Done**: MapLibre with OpenFreeMap tiles; pins at the stations' coordinates |
+| Directions | `directions` action | **Linked**: opens Google Maps walking directions to the station |
+| Walking route and MBTA | `route` and `transit` form branches | Not linked yet (shows a notice). Route geometry and search radius, or stop ID and radius |
 | Reports and reviews | `report` form branch | Create a report or a review using the location ID |
 | Favorite stations | `favorite` and `remove` click branches | Read, add, or remove a user's saved locations |
 | Account and password reset | `login`, `signup`, `reset` form branches | Account auth, reset request and authenticated history |
